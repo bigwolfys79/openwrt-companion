@@ -1,0 +1,15 @@
+# Node / Vite
+node_modules/
+dist/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Tooling state
+.mimosa/
