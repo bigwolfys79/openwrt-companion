@@ -5,7 +5,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isEnabled as autostartIsEnabled, enable as autostartEnable, disable as autostartDisable } from "@tauri-apps/plugin-autostart";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
-import type { Device, Radio, Settings, Snapshot } from "./types";
+import type { Device, Radio, Settings, Snapshot, SpeedLimit } from "./types";
 import { t, setLang, getLang, normalizeLang, REPO_URL, type Lang } from "./i18n";
 
 /* ---------- helpers ---------- */
@@ -300,18 +300,20 @@ function SignalBars({ dbm }: { dbm: number | null }) {
 }
 
 function DeviceCard({
-  dev, renaming, speedDown, speedUp, onStartRename, onSaveRename, onKick, onBlock, onSetKind, onPin,
+  dev, renaming, speedDown, speedUp, limit, onStartRename, onSaveRename, onKick, onBlock, onSetKind, onPin, onLimit,
 }: {
   dev: Device;
   renaming: string | null;
   speedDown: number | null;
   speedUp: number | null;
+  limit?: SpeedLimit;
   onStartRename: (mac: string) => void;
   onSaveRename: (mac: string, name: string) => void;
   onKick: (mac: string) => void;
   onBlock: (mac: string, block: boolean, wifi?: boolean) => void;
   onSetKind: (mac: string, kind: string) => void;
   onPin: (mac: string) => void;
+  onLimit: (dev: Device) => void;
 }) {
   const [draft, setDraft] = useState(dev.alias ?? "");
   const [kindMenu, setKindMenu] = useState(false);
@@ -371,6 +373,11 @@ function DeviceCard({
           <div className="device-name" title={dev.name}>
             {display}
             {dev.blocked && <span className="badge badge-blocked">{t("device.blockBadge")}</span>}
+            {limit && (limit.downMbit > 0 || limit.upMbit > 0) && (
+              <span className="badge badge-limit" title={t("device.limit")}>
+                {t("device.limitBadge", { down: limit.downMbit, up: limit.upMbit })}
+              </span>
+            )}
             {dev.alias && <span className="badge">{dev.name}</span>}
           </div>
         )}
@@ -396,6 +403,9 @@ function DeviceCard({
         </button>
         <button className="icon-btn" title={t("device.rename")} onClick={() => onStartRename(dev.mac)}>
           ✎
+        </button>
+        <button className="icon-btn" title={t("device.limit")} onClick={() => onLimit(dev)}>
+          🚦
         </button>
         {dev.wifi && (
           <button className="icon-btn" title={t("device.kick")} onClick={() => onKick(dev.mac)}>
@@ -425,6 +435,45 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
         <div className="modal-body">{children}</div>
       </div>
     </div>
+  );
+}
+
+function LimitDialog({
+  dev, limit, onClose, onSave,
+}: {
+  dev: Device;
+  limit?: SpeedLimit;
+  onClose: () => void;
+  onSave: (mac: string, down: number, up: number) => void;
+}) {
+  const [down, setDown] = useState(String(limit?.downMbit || ""));
+  const [up, setUp] = useState(String(limit?.upMbit || ""));
+  const num = (v: string) => Math.min(10000, Math.max(0, Math.floor(Number(v) || 0)));
+  const save = () => onSave(dev.mac, num(down), num(up));
+  return (
+    <Modal title={`${t("device.limitTitle")} — ${dev.alias ?? dev.name}`} onClose={onClose}>
+      <div className="limit-form">
+        <label>
+          <span>{t("device.limitDown")}</span>
+          <input autoFocus type="number" min={0} max={10000} value={down}
+            onChange={(e) => setDown(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && save()} placeholder="0" />
+        </label>
+        <label>
+          <span>{t("device.limitUp")}</span>
+          <input type="number" min={0} max={10000} value={up}
+            onChange={(e) => setUp(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && save()} placeholder="0" />
+        </label>
+        <div className="limit-hint">{t("device.limitHint")}</div>
+        <div className="limit-btns">
+          <button className="btn btn-ghost" onClick={() => { setDown(""); setUp(""); }}>
+            {t("device.limitReset")}
+          </button>
+          <button className="btn btn-primary" onClick={save}>{t("device.limitSave")}</button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -777,6 +826,7 @@ function SettingsView({
         profileName,
         notify,
         tariffTestDays: s.tariffTestDays ?? 7,
+        aghPort: Math.max(1, Math.min(65535, Math.floor(Number(s.aghPort) || 3000))),
       });
       const model = await invoke<string>("test_connection");
       setStatus({ ok: true, msg: t("set.connected", { model }) });
@@ -870,6 +920,17 @@ function SettingsView({
           />
           <span>{s.pollIntervalSecs} {t("set.sec")}</span>
         </div>
+        <div className="hint">{t("set.pollHint")}</div>
+      </label>
+      <label>
+        {t("set.aghPort")}
+        <input
+          type="number"
+          min={1}
+          max={65535}
+          value={s.aghPort ?? 3000}
+          onChange={(e) => setS({ ...s, aghPort: Number(e.target.value) })}
+        />
       </label>
       <label>
         {t("set.tiles")}
@@ -1049,6 +1110,12 @@ export default function App() {
   const [pollSecs, setPollSecs] = useState(5);
   const [statsRows, setStatsRows] = useState(2);
   const [, setUiTick] = useState(0); // forces re-render when language changes
+  const [limits, setLimits] = useState<Record<string, SpeedLimit>>({});
+  const [limitDev, setLimitDev] = useState<Device | null>(null);
+  const [aghFound, setAghFound] = useState(false);
+  const aghRef = useRef(false);
+  const onlineRef = useRef(false);
+  const setAgh = (v: boolean) => { aghRef.current = v; setAghFound(v); };
 
   useEffect(() => {
     invoke<Settings>("get_settings")
@@ -1058,9 +1125,12 @@ export default function App() {
         notifyRef.current = s.notify !== false;
         setLang(normalizeLang(s.language));
         document.documentElement.dataset.theme = s.theme === "light" ? "light" : "dark";
+        setLimits(s.limits ?? {});
         setUiTick((n) => n + 1);
       })
       .catch(() => {});
+    // AdGuard Home: тихо проверяем раз при старте; кнопка появляется, если жив
+    invoke<number>("detect_adguard").then((p) => setAgh(p > 0)).catch(() => {});
   }, []);
 
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1098,7 +1168,7 @@ export default function App() {
     if (snap.status !== "ok") {
       if (!offlineNotified.current) {
         offlineNotified.current = true;
-        notifySend(t("ntf.routerDown"), snap.error ?? t("main.noConn"));
+        notifySend(t("ntf.routerDown"), t("main.offlineHint"));
       }
       return;
     }
@@ -1124,6 +1194,13 @@ export default function App() {
       prevSnap.current = snapRef.current;
       setSnap(e.payload);
       diffNotify(e.payload);
+      // AdGuard Home: проверяем при (re)connect, а не на каждом опросе —
+      // без AGH не долбим роутер пятью запросами каждые N секунд
+      const online = e.payload.status === "ok";
+      if (online && !onlineRef.current) {
+        invoke<number>("detect_adguard").then((p) => setAgh(p > 0)).catch(() => {});
+      }
+      onlineRef.current = online;
     });
     // TOFU-прозрачность: при первом SSH-подключении показываем закреплённый
     // отпечаток, чтобы пользователь мог сверить его с роутером
@@ -1157,6 +1234,30 @@ export default function App() {
     try {
       await invoke("toggle_pin", { mac });
       setSnap(await invoke<Snapshot>("get_snapshot"));
+    } catch (e) {
+      showToast(t("act.err", { e: String(e) }));
+    }
+  };
+
+  const doSetLimits = async (mac: string, down: number, up: number) => {
+    setLimitDev(null);
+    try {
+      const pending = await invoke<number>("set_limits", { mac, down, up });
+      setLimits((prev) => {
+        const next = { ...prev };
+        if (down === 0 && up === 0) delete next[mac];
+        else next[mac] = { downMbit: down, upMbit: up };
+        return next;
+      });
+      showToast(pending > 0 ? t("device.limitPending", { n: pending }) : t("device.limitApplied"));
+    } catch (e) {
+      showToast(t("device.limitErr", { e: String(e) }));
+    }
+  };
+
+  const openWebUi = async (kind: "luci" | "adguard") => {
+    try {
+      await invoke("open_webui", { kind });
     } catch (e) {
       showToast(t("act.err", { e: String(e) }));
     }
@@ -1253,6 +1354,8 @@ export default function App() {
               setPollSecs(s.pollIntervalSecs);
               setStatsRows(s.statsRows ?? 2);
             } catch { /* keep current */ }
+            // адрес/порт могли смениться — кнопка AdGuard пересчитывается сразу
+            invoke<number>("detect_adguard").then((p) => setAgh(p > 0)).catch(() => {});
           }}
           onClose={() => setSettingsOpen(false)}
         />
@@ -1262,7 +1365,7 @@ export default function App() {
             <div className="offline">
               <div className="offline-icon">📡</div>
               <b>{t("main.offline")}</b>
-              <span>{snap?.error ?? t("main.noConn")}</span>
+              <span title={snap?.error ?? ""}>{t("main.offlineHint")}</span>
               <button className="btn btn-ghost" onClick={() => invoke("get_snapshot")}>
                 {t("main.retry")}
               </button>
@@ -1289,6 +1392,10 @@ export default function App() {
               <div className="toolbar">
                 <div className="toolbar-btns">
                   <button className="icon-btn" title={t("act.diag")} onClick={() => setDiagOpen(true)}>🩺</button>
+                  <button className="icon-btn" title={t("web.luci")} onClick={() => openWebUi("luci")}>🌐</button>
+                  {aghFound && (
+                    <button className="icon-btn" title={t("web.agh")} onClick={() => openWebUi("adguard")}>🛡</button>
+                  )}
                   <button className="icon-btn" title={t("act.backup")} onClick={doBackup}>💾</button>
                   <button
                     className="icon-btn"
@@ -1346,6 +1453,8 @@ export default function App() {
                       onBlock={doBlock}
                       onSetKind={doSetKind}
                       onPin={doPin}
+                      limit={limits[d.mac]}
+                      onLimit={setLimitDev}
                     />
                   );
                 })}
@@ -1370,6 +1479,9 @@ export default function App() {
         />
       )}
       {diagOpen && <DiagModal onClose={() => setDiagOpen(false)} showToast={showToast} />}
+      {limitDev && (
+        <LimitDialog dev={limitDev} limit={limits[limitDev.mac]} onClose={() => setLimitDev(null)} onSave={doSetLimits} />
+      )}
     </div>
   );
 }

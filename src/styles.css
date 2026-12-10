@@ -382,6 +382,21 @@ html, body {
   flex-shrink: 0;
 }
 .badge-blocked { color: var(--danger); }
+.badge-limit { color: var(--accent); }
+.limit-form { display: flex; flex-direction: column; gap: 10px; }
+.limit-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; opacity: 0.9; }
+.limit-form input {
+  background: var(--bg-elev);
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 8px 10px;
+  font-size: 13px;
+  outline: none;
+}
+.limit-form input:focus { border-color: var(--accent); }
+.limit-hint { font-size: 11px; opacity: 0.6; }
+.limit-btns { display: flex; justify-content: space-between; gap: 8px; }
 
 .device-meta {
   display: flex;

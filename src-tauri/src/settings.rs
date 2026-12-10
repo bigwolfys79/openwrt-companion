@@ -59,6 +59,24 @@ pub struct Settings {
     /// интервал автотеста: 0 = никогда (только вручную), 1 / 3 / 7 дней
     #[serde(default = "default_tariff_days")]
     pub tariff_test_days: u32,
+    /// лимиты скорости для устройств: MAC -> {down_mbit, up_mbit}; 0 = не ограничено
+    #[serde(default)]
+    pub limits: HashMap<String, SpeedLimit>,
+    /// порт AdGuard Home на роутере (для автоопределения кнопки входа)
+    #[serde(default = "default_agh_port")]
+    pub agh_port: u16,
+}
+
+/// Лимит скорости устройства (Мбит/с); 0 = без ограничения.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedLimit {
+    pub down_mbit: u32,
+    pub up_mbit: u32,
+}
+
+fn default_agh_port() -> u16 {
+    3000
 }
 
 fn default_tariff_days() -> u32 {
@@ -103,7 +121,7 @@ impl Default for Settings {
             username: "root".into(),
             password_b64: String::new(),
             has_password: false,
-            poll_interval_secs: 5,
+            poll_interval_secs: 3,
             aliases: HashMap::new(),
             kinds: HashMap::new(),
             stats_rows: default_stats_rows(),
@@ -118,6 +136,8 @@ impl Default for Settings {
             tariff_mbit: 0,
             tariff_test_at: 0,
             tariff_test_days: default_tariff_days(),
+            limits: HashMap::new(),
+            agh_port: default_agh_port(),
         }
     }
 }

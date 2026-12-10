@@ -1,5 +1,6 @@
 mod commands;
 mod i18n;
+mod limits;
 mod monitor;
 pub mod settings;
 pub mod snapshot;
@@ -81,6 +82,9 @@ pub fn run() {
             commands::open_external,
             commands::acl_setup_command_cmd,
             commands::run_speedtest,
+            commands::set_limits,
+            commands::detect_adguard,
+            commands::open_webui,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenWrt Companion");

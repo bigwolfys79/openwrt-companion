@@ -29,6 +29,13 @@ pub fn show_main_window(app: &AppHandle, near_cursor: bool) {
         }
         let _ = win.show();
         let _ = win.set_focus();
+        // WebView2 workaround: a transparent window created hidden (and/or
+        // restored via hide()) may show as fully transparent until it is
+        // resized, so nudge the size by 1px and back to force a repaint.
+        if let Ok(size) = win.inner_size() {
+            let _ = win.set_size(tauri::PhysicalSize::new(size.width - 1, size.height));
+            let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
+        }
     }
 }
 

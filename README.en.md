@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.md)
 
-![Version](https://img.shields.io/badge/version-1.3.0-blue) ![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey) ![License](https://img.shields.io/badge/license-CC%20BY--NC%204.0-orange)
+![Version](https://img.shields.io/badge/version-1.3.2-blue) ![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey) ![License](https://img.shields.io/badge/license-CC%20BY--NC%204.0-orange)
 
 A compact desktop companion for your **OpenWrt** router: a live "who's online and how the router is doing" panel + an animated tray icon. No cloud, no web UI — everything straight from your router.
 
@@ -17,18 +17,21 @@ A compact desktop companion for your **OpenWrt** router: a live "who's online an
 - **Animated tray icon**: 4 bars by traffic level, green/red flash when devices connect/disconnect, top-10 device menu with live speeds + Wi-Fi/router reboot right from the tray
 - **Automatic plan speed measurement**: the app measures your real channel capacity (4 parallel streams to the nearest CDN node, straight from the router) and scales the tray bars to it — no manual input needed; auto re-check every 1/3/7 days or manual only
 - **Windows notifications**: device connected/disconnected, router unreachable
+- A friendly "Modem is offline" screen instead of a technical error while the router is down or rebooting
 
 ### Interface
 - **Two languages — English and Russian**: switcher in settings, choice is persisted; everything is translated, including the tray menu
 - **Dark & light themes**: toggle in settings, applied instantly
 - **Bilingual installer**: language selection at setup
 - About section: version, license, project page link
+- Toolbar buttons: 🌐 **router web UI (LuCI)** — opens already logged in, no password prompt; 🛡 **AdGuard Home** — auto-discovered on ports 3000/8080/8083/80 (port configurable in settings); sign in with your AGH account
 
 ### Control
 - Device renaming (aliases), 📌 pinning, manual icon type
 - ⏏ **Disconnect a client from Wi-Fi** (deauth) and 🚫 **firewall blocking** (per-MAC rule)
 - Restart a radio (2.4/5 GHz separately) or the whole router
 - One-click Wi-Fi channel change
+- 🚦 **Per-device speed limit** — download and upload separately (Mbit/s, 0 = unlimited). nftables rules in `/etc/nftables.d/` survive router reboots. Download is matched by the device's IPv4: while the device is offline the download limit is inactive
 
 ### Air scan
 - List of neighbouring networks with signal and security, co-channel/overlap highlighting
@@ -45,13 +48,14 @@ A compact desktop companion for your **OpenWrt** router: a live "who's online an
 - Router password stored locally, encrypted with **Windows DPAPI** (bound to your account)
 - **SSH host key pinning**: the router's key fingerprint is learned on first connect and verified on every next one; key change (reflash/intercept) blocks the connection. "Forget SSH key" button for reflashes
 - Zero cloud: the app talks only to your router
+- The LuCI button drops a one-time randomly-named page into the router's web root (password inside); the router deletes it itself after 2 minutes
 
 ### Multi-router
 - Multiple profiles (home / dacha / …): switch in two clicks, each with its own name, host, username and password
 
 ## 🚀 Installation
 
-1. Download `OpenWrt Companion_1.3.0_x64-setup.exe` from the [Releases](../../releases) page
+1. Download `OpenWrt Companion_1.3.2_x64-setup.exe` from the [Releases](../../releases) page
 2. Pick the installer language (english / русский) and install — settings open on first launch
 3. Enter the router address, username and password → "Test"
 

@@ -13,6 +13,9 @@ pub fn start(app: AppHandle) {
         // подряд идущие неудачи: оффлайн объявляется только после двух, чтобы
         // одиночный сетевой выброс не флапал иконкой и оффлайн-уведомлением
         let mut err_streak: u32 = 0;
+        // был ли уже успешный опрос: первый успех тоже повод переустановить
+        // tc-лимиты (старт приложения / свежая загрузка роутера)
+        let mut ever_ok = false;
         loop {
             let interval = {
                 let state = app.state::<crate::snapshot::AppState>();
@@ -22,12 +25,27 @@ pub fn start(app: AppHandle) {
             let snap = build_snapshot(&app.state::<crate::snapshot::AppState>()).await;
             match &snap {
                 Ok(s) => {
+                    let reconnected = !ever_ok || err_streak > 0;
+                    ever_ok = true;
                     err_streak = 0;
                     let _ = app.emit("snapshot", s);
                     let _ = update_tray(&app, s, prev.as_ref());
                     prev = Some(s.clone());
                     // автотест скорости тарифа по расписанию (1/3/7 дней)
                     crate::speedtest::maybe_autotest(&app);
+                    // лимиты скорости лежат в /etc/nftables.d и переживают
+                    // перезагрузку роутера сами; сверяем после reconnect (и при
+                    // старте) на случай, пока роутер был недоступен при set_limits
+                    if reconnected {
+                        let ips = crate::limits::ips_from_devices(&s.devices);
+                        let app2 = app.clone();
+                        tokio::spawn(async move {
+                            let state = app2.state::<crate::snapshot::AppState>();
+                            if let Err(e) = crate::limits::apply(&state, &ips).await {
+                                eprintln!("limits re-apply: {e}");
+                            }
+                        });
+                    }
                 }
                 Err(e) => {
                     err_streak += 1;

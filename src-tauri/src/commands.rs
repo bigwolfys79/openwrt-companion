@@ -54,6 +54,7 @@ pub async fn save_settings(
     profile_name: Option<String>,
     notify: Option<bool>,
     tariff_test_days: Option<u32>,
+    agh_port: Option<u16>,
 ) -> Result<(), String> {
     // Единая write-блокировка на весь read-modify-write: параллельные команды
     // (set_alias / toggle_pin) не могут вклиниться между клоном и записью.
@@ -75,6 +76,9 @@ pub async fn save_settings(
         // интервал автотеста скорости тарифа: 0 = никогда (только вручную)
         if let Some(d) = tariff_test_days {
             s.tariff_test_days = if matches!(d, 0 | 1 | 3 | 7) { d } else { s.tariff_test_days };
+        }
+        if let Some(p) = agh_port {
+            s.agh_port = p;
         }
         // persist the edited values into the active profile too (host/name/password),
         // so switching profiles later doesn't lose them
@@ -170,19 +174,48 @@ pub fn open_external(url: String) -> Result<(), String> {
     {
         return Err("URL содержит недопустимые символы".into());
     }
+    spawn_browser(&url)
+}
+
+/// Router web pages (LuCI, AdGuard Home) are plain http on the LAN — the one
+/// deliberate exception to the https-only rule in `open_external`. The URL
+/// must point at the configured router host itself and consist of "boring"
+/// characters only, and it is launched without a shell: nothing that came
+/// from settings can turn into a command line.
+pub(crate) fn open_router_page(url: &str, router_host: &str) -> Result<(), String> {
+    // host as an address/hostname only (no scheme, port, path, metacharacters)
+    let host_ok = !router_host.is_empty()
+        && router_host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    if !host_ok {
+        return Err("Адрес роутера должен быть IP или именем хоста (без http:// и порта)".into());
+    }
+    let tail = url
+        .strip_prefix(&format!("http://{router_host}"))
+        .filter(|t| t.starts_with('/') || t.starts_with(':'));
+    let boring = url
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "./:-_".contains(c));
+    if !(boring && tail.is_some()) {
+        return Err("router page URL rejected".into());
+    }
+    spawn_browser(url)
+}
+
+/// Hand a URL to the default browser without going through a shell.
+fn spawn_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", &url])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(not(windows))]
     {
         std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(url)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -305,7 +338,9 @@ pub async fn reboot_radio_impl(client: &crate::ubus::UbusClient, device: &str) -
     }
 
     // fallback via uci: disable -> commit+apply -> wait -> enable -> commit+apply
-    let section = format!("wireless.{device}");
+    // NOTE: "section" must be the bare UCI section name ("radio0"); passing
+    // "wireless.radio0" is rejected by rpcd with ubus error 2 (INVALID_ARGUMENT).
+    let section = device;
     client
         .call("uci", "set", json!({"config": "wireless", "section": section, "values": {"disabled": "1"}}))
         .await?;
@@ -318,9 +353,11 @@ pub async fn reboot_radio_impl(client: &crate::ubus::UbusClient, device: &str) -
         .call("uci", "set", json!({"config": "wireless", "section": section, "values": {"disabled": "0"}}))
         .await?;
     client.call("uci", "commit", json!({"config": "wireless"})).await?;
-    client
+    // rpcd applies changes on commit, so apply usually returns ubus error 5
+    // (NO_DATA) — noise, same as in set_channel; the commit did the work.
+    let _ = client
         .call("uci", "apply", json!({"rollback": false}))
-        .await?;
+        .await;
     Ok(())
 }
 
@@ -593,4 +630,244 @@ pub async fn set_channel(state: State<'_, AppState>, device: String, channel: i6
 #[tauri::command]
 pub async fn run_speedtest(state: State<'_, AppState>) -> Result<u32, String> {
     crate::speedtest::measure_and_save(&state).await
+}
+
+/// Сохранить лимит скорости устройства (0 = не ограничено) и применить его
+/// на роутере. Возвращает, сколько лимитов приёма пока не применилось
+/// (у устройства нет известного IPv4) — оно включится при следующем опросе.
+#[tauri::command]
+pub async fn set_limits(
+    state: State<'_, AppState>,
+    mac: String,
+    down: u32,
+    up: u32,
+) -> Result<u32, String> {
+    let mac = mac.to_uppercase().replace('-', ":");
+    {
+        let mut s = state.settings.inner.write();
+        let old = s.limits.get(&mac).cloned();
+        if down == 0 && up == 0 {
+            s.limits.remove(&mac);
+        } else {
+            s.limits.insert(
+                mac.clone(),
+                crate::settings::SpeedLimit {
+                    down_mbit: down.min(10_000),
+                    up_mbit: up.min(10_000),
+                },
+            );
+        }
+        if let Err(e) = state.settings.save(&s) {
+            match old {
+                Some(v) => s.limits.insert(mac, v),
+                None => s.limits.remove(&mac),
+            };
+            return Err(e);
+        }
+    }
+    // IP устройств нужны правилам приёма (ip daddr); без снапшота — только MAC
+    let ips = match build_snapshot(&state).await {
+        Ok(s) => crate::limits::ips_from_devices(&s.devices),
+        Err(_) => std::collections::HashMap::new(),
+    };
+    crate::limits::apply(&state, &ips).await?;
+    // сколько устройств с лимитом приёма сейчас не покрыто правилом (нет IPv4)
+    let pending = {
+        let s = state.settings.inner.read();
+        crate::limits::unenforced_downloads(&s.limits, &ips).len() as u32
+    };
+    Ok(pending)
+}
+/// AdGuard Home жив на этом порту? Его SPA-оболочка не содержит слова
+/// "adguard", поэтому смотрим уникальный для AGH ответ API: /control/status
+/// без авторизации отвечает 401/403 с пустым JSON-телом.
+async fn agh_present(host: &str, port: u16) -> bool {
+    let shell = format!("http://{host}:{port}/login.html");
+    let api = format!("http://{host}:{port}/control/status");
+    let res = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let shell = reqwest::get(&shell).await.ok()?;
+        let api = reqwest::get(&api).await.ok()?;
+        let code = api.status().as_u16();
+        // AGH: shell отдаётся, API отвечает 401/403 (не другой веб-сервер на этом порту)
+        Some(shell.status().is_success() && matches!(code, 401 | 403) && shell.text().await.unwrap_or_default().len() > 100)
+    })
+    .await;
+    matches!(res, Ok(Some(true)))
+}
+
+/// Ищет AdGuard Home на роутере: сначала настроенный порт, затем типовые
+/// (3000/8080/8083/80). Возвращает рабочий порт или 0, если не найден.
+#[tauri::command]
+pub async fn detect_adguard(state: State<'_, AppState>) -> Result<u16, String> {
+    let (host, port) = {
+        let s = state.settings.inner.read();
+        (s.host.clone(), s.agh_port)
+    };
+    let mut ports = vec![port, 3000, 8080, 8083, 80];
+    ports.dedup();
+    for p in ports {
+        if agh_present(&host, p).await {
+            return Ok(p);
+        }
+    }
+    Ok(0)
+}
+
+/// Random lowercase-hex string from OS-seeded hasher keys (each `RandomState`
+/// is keyed with fresh entropy), used for unguessable temp file names.
+fn random_hex(len: usize) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::with_capacity(len + 16);
+    let mut n = 0u64;
+    while out.len() < len {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(n);
+        h.write_usize(&out as *const String as usize);
+        n += 1;
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out.truncate(len);
+    out
+}
+
+const LOGIN_PAGE_TTL_SECS: u32 = 120;
+
+/// same-origin LuCI login page hosted ON the router: a cross-site navigation
+/// cannot carry LuCI's SameSite=strict cookie after login, but a page served
+/// by the router itself POSTs from the same origin and lands logged-in.
+/// Values are HTML-escaped into hidden inputs.
+fn luci_login_page(user: &str, pass: &str) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    };
+    format!(
+        "<!doctype html><meta charset=utf-8><title>OpenWrt Companion</title>\
+<body onload=\"document.forms[0].submit()\">\
+<form method=POST action=\"/cgi-bin/luci/\">\
+<input type=hidden name=luci_username value=\"{}\">\
+<input type=hidden name=luci_password value=\"{}\">\
+</form><noscript><input type=submit value=\"Войти\"></noscript></body>",
+        esc(user),
+        esc(pass)
+    )
+}
+
+/// Shell script (ash) that sweeps stale login pages, writes `name` into the
+/// web root and has the router itself delete it after the TTL — cleanup does
+/// not depend on the app still running (or on the SSH channel staying up).
+fn build_luci_login_script(name: &str, page: &str) -> String {
+    format!(
+        "rm -f /www/oc-login-*.html\n\
+cat > /www/{name} <<'OC_LOGIN_PAGE_EOF'\n{page}\nOC_LOGIN_PAGE_EOF\n\
+chmod 644 /www/{name} || {{ echo OCERR:write; exit 0; }}\n\
+( sleep {LOGIN_PAGE_TTL_SECS}; rm -f /www/{name} ) </dev/null >/dev/null 2>&1 &\n\
+echo OCDATA:written\n"
+    )
+}
+
+/// Открыть веб-интерфейс роутера: kind = "luci" | "adguard".
+/// LuCI: по SSH кладём в веб-корень роутера одноразовую same-origin страницу
+/// логина и открываем её — браузер POST-ит форму с того же origin, получает
+/// sysauth-куку и попадает в интерфейс залогиненным (при кросс-сайтовом входе
+/// SameSite=strict-кука LuCI не применяется). Имя файла случайное, сам файл
+/// роутер удаляет через 2 минуты.
+/// AdGuard Home: у него свой JSON-API логина и отдельная учётка, поэтому
+/// просто открываем страницу входа на найденном порту.
+#[tauri::command]
+pub async fn open_webui(state: State<'_, AppState>, kind: String) -> Result<(), String> {
+    let (host, user, pass, agh_port) = {
+        let s = state.settings.inner.read();
+        (s.host.clone(), s.username.clone(), s.password(), s.agh_port)
+    };
+    let url = match kind.as_str() {
+        "luci" => {
+            if pass.is_empty() {
+                return Err("Пароль не задан — укажите его в настройках".into());
+            }
+            let name = format!("oc-login-{}.html", random_hex(32));
+            let page = luci_login_page(&user, &pass);
+            let script = build_luci_login_script(&name, &page);
+            let written = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    state.ssh.run(&host, &user, &pass, &script),
+                )
+                .await,
+                Ok(Ok(out)) if String::from_utf8_lossy(&out).contains("OCDATA:written")
+            );
+            if written {
+                format!("http://{host}/{name}")
+            } else {
+                // страницу положить не удалось (нет SSH и т.п.) — обычный вход LuCI
+                format!("http://{host}/cgi-bin/luci/")
+            }
+        }
+        "adguard" => {
+            let mut ports = vec![agh_port, 3000, 8080, 8083, 80];
+            ports.dedup();
+            let mut port = 0u16;
+            for &p in &ports {
+                if p != 0 && agh_present(&host, p).await {
+                    port = p;
+                    break;
+                }
+            }
+            if port == 0 {
+                return Err(format!(
+                    "AdGuard Home не найден на {host} (проверьте, что он установлен, и порт в настройках)"
+                ));
+            }
+            format!("http://{host}:{port}/login.html")
+        }
+        _ => return Err("unknown webui kind".into()),
+    };
+    open_router_page(&url, &host)
+}
+
+#[cfg(test)]
+mod webui_tests {
+    use super::*;
+
+    #[test]
+    fn router_pages_are_confined_to_the_router_host() {
+        assert!(open_router_page("http://192.168.1.1/cgi-bin/luci/", "192.168.1.1").is_ok());
+        assert!(open_router_page("http://192.168.1.1:8080/login.html", "192.168.1.1").is_ok());
+        assert!(open_router_page("http://router.local/oc-login-abc.html", "router.local").is_ok());
+        // anything that is not the plain router host or carries metacharacters
+        for bad in [
+            "https://192.168.1.1/",
+            "http://192.168.1.1.evil.com/",
+            "http://evil.com/192.168.1.1",
+            "http://192.168.1.1@evil.com/",
+            "http://192.168.1.1/x&calc",
+            "http://192.168.1.1/x y",
+            "http://192.168.1.10/",
+        ] {
+            assert!(open_router_page(bad, "192.168.1.1").is_err(), "{bad}");
+        }
+        // a host smuggled in through settings
+        assert!(open_router_page("http://a&calc/", "a&calc").is_err());
+        assert!(open_router_page("http://192.168.1.1/", "").is_err());
+    }
+
+    #[test]
+    fn login_page_and_script_are_wellformed() {
+        let a = random_hex(32);
+        let b = random_hex(32);
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+
+        let page = luci_login_page("ro\"ot", "p&w<\"'>\nsecond line");
+        assert!(page.contains("name=luci_username value=\"ro&quot;ot\""));
+        assert!(page.contains("name=luci_password value=\"p&amp;w&lt;&quot;'&gt;\nsecond line\""));
+        assert!(page.contains("action=\"/cgi-bin/luci/\""));
+
+        let s = build_luci_login_script("oc-login-x.html", &page);
+        assert!(s.starts_with("rm -f /www/oc-login-*.html\n"));
+        assert!(s.contains("cat > /www/oc-login-x.html <<'OC_LOGIN_PAGE_EOF'\n"));
+        assert!(s.contains("\nOC_LOGIN_PAGE_EOF\n"));
+        assert!(s.contains("( sleep 120; rm -f /www/oc-login-x.html ) </dev/null >/dev/null 2>&1 &\n"));
+        assert!(s.trim_end().ends_with("echo OCDATA:written"));
+    }
 }

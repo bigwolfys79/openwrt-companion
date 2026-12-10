@@ -63,6 +63,11 @@ export interface RouterProfile {
   hasPassword: boolean;
 }
 
+export interface SpeedLimit {
+  downMbit: number;
+  upMbit: number;
+}
+
 export interface Settings {
   host: string;
   username: string;
@@ -84,4 +89,8 @@ export interface Settings {
   tariffTestAt: number;
   /** интервал автотеста: 0 = никогда (только вручную), 1 / 3 / 7 дней */
   tariffTestDays: number;
+  /** лимиты скорости: MAC -> {downMbit, upMbit}; 0 = не ограничено */
+  limits?: Record<string, SpeedLimit>;
+  /** порт AdGuard Home на роутере */
+  aghPort: number;
 }
